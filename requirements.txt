@@ -13,3 +13,5 @@ openai
 pydantic
 tenacity
 python-dotenv
+elevenlabs
+moviepy

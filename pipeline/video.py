@@ -7,10 +7,13 @@ import ffmpeg
 import cv2
 import numpy as np
 import librosa
+from moviepy.editor import VideoFileClip, concatenate_videoclips, AudioFileClip
 
 from .journeys import JourneyShort
 from .transcriber import TranscriptSegment
 from .constants import _KEYWORDS, EMOJI_MAP
+from .commentary import identify_hook, generate_commentary
+from .eleven_labs import get_elevenlabs_client, generate_and_save_audio
 
 # --- Kalman Filter for Face Tracking ---
 
@@ -158,8 +161,8 @@ class MultiFaceTracker:
                     frame_timestamp
                 ))
 
-        # --- Sort trackers by horizontal position for consistent ordering ---
-        self.trackers.sort(key=lambda t: t.center[0])
+        # --- Sort trackers by face size (area) for consistent ordering ---
+        self.trackers.sort(key=lambda t: t.size[0] * t.size[1], reverse=True)
         
         return self.trackers
 
@@ -310,6 +313,7 @@ def _render_segment(
     face_detection_scale_factor: float,
     face_detection_min_neighbors: int,
     face_detection_min_size: int,
+    no_captions: bool = False,
 ) -> None:
     duration = end - start
     if duration < 0.3:
@@ -330,7 +334,7 @@ def _render_segment(
     fps = cap.get(cv2.CAP_PROP_FPS)
     if fps <= 0: fps = 30.0
     
-    # Target size: 9:16 (1080x1920)
+    # Target size: 4:3 (e.g., 1440x1080) inside a 9:16 frame (1080x1920)
     target_w, target_h = 1080, 1920
     
     video_tmp = out_path.with_suffix(".video.mp4")
@@ -354,11 +358,7 @@ def _render_segment(
     frame_count = 0
     total_frames = int(duration * fps)
 
-    current_view_mode = 'single'  # 'single' or 'split'
-    two_face_frames = 0
-    SPLIT_VIEW_THRESHOLD = 30  # Frames to confirm two faces
     smoothing_factor = 0.1  # Smaller value = smoother camera
-    
     smooth_x, smooth_y = -1, -1
 
     while frame_count < total_frames:
@@ -372,88 +372,59 @@ def _render_segment(
 
         trackers = tracker.track_faces(frame, current_time)
 
-        if len(trackers) == 2:
-            two_face_frames += 1
-            if two_face_frames >= SPLIT_VIEW_THRESHOLD:
-                current_view_mode = 'single' # Disabled split view
-        else:
-            two_face_frames = 0
-            current_view_mode = 'single'
-
         target_x_offset, target_y_offset = -1, -1
         crop_w, crop_h = -1, -1
 
-        if current_view_mode == 'split':
-            # --- Two-face split screen ---
-            trackers.sort(key=lambda t: t.center[1])
-            top_face, bottom_face = trackers[0], trackers[1]
+        # Always use the single-face logic, which will follow the largest face
+        # if available, or center crop otherwise.
+        aspect = 4 / 5  # 4:5 aspect ratio for the main content
+        crop_h = int(h / zoom_factor)
+        crop_w = int(crop_h * aspect)
 
-            frames = []
-            for face_tracker in [top_face, bottom_face]:
-                face_center = face_tracker.center
-                
-                aspect = target_w / (target_h / 2)
-                
-                # Apply zoom
-                crop_h = int(h / zoom_factor)
-                crop_w = int(crop_h * aspect)
-                
-                if crop_w > w:
-                    crop_w = w
-                    crop_h = int(w / aspect)
+        if crop_w > w:
+            crop_w = w
+            crop_h = int(w / aspect)
 
-                x_offset = face_center[0] - crop_w // 2
-                y_offset = face_center[1] - crop_h // 2
-                
-                x_offset = max(0, min(x_offset, w - crop_w))
-                y_offset = max(0, min(y_offset, h - crop_h))
-                
-                cropped_frame = frame[y_offset:y_offset+crop_h, x_offset:x_offset+crop_w]
-                
-                resized_frame = cv2.resize(cropped_frame, (target_w, target_h // 2), interpolation=cv2.INTER_LANCZOS4)
-                frames.append(resized_frame)
+        if trackers:
+            # --- Follow the most prominent (largest) face ---
+            face_center = trackers[0].center
+            target_x_offset = face_center[0] - crop_w // 2
+            target_y_offset = face_center[1] - crop_h // 2
+        else:
+            # --- Zero faces, center crop ---
+            target_x_offset = (w - crop_w) // 2
+            target_y_offset = (h - crop_h) // 2
 
-            final_frame = cv2.vconcat(frames)
+        # Apply smoothing
+        if smooth_x == -1: # First frame
+            smooth_x, smooth_y = target_x_offset, target_y_offset
+        else:
+            smooth_x = int(smooth_x * (1 - smoothing_factor) + target_x_offset * smoothing_factor)
+            smooth_y = int(smooth_y * (1 - smoothing_factor) + target_y_offset * smoothing_factor)
 
-        else: # Single or no-face view
-            aspect = target_w / target_h
-            crop_h = int(h / zoom_factor)
-            crop_w = int(crop_h * aspect)
+        x_offset = max(0, min(smooth_x, w - crop_w))
+        y_offset = max(0, min(smooth_y, h - crop_h))
+        
+        cropped_frame = frame[y_offset:y_offset+crop_h, x_offset:x_offset+crop_w]
 
-            if crop_w > w:
-                crop_w = w
-                crop_h = int(w / aspect)
+        # Fit the 4:3 crop into the 1080x1920 frame
+        fit_h = target_w * (1 / aspect)
+        fit_h = int(fit_h)
+        
+        resized_crop = cv2.resize(cropped_frame, (target_w, fit_h), interpolation=cv2.INTER_LANCZOS4)
 
-            if len(trackers) == 1:
-                # --- Single face, follow it ---
-                face_center = trackers[0].center
-                target_x_offset = face_center[0] - crop_w // 2
-                target_y_offset = face_center[1] - crop_h // 2
-            else:
-                # --- Zero or >2 faces, center crop ---
-                target_x_offset = (w - crop_w) // 2
-                target_y_offset = (h - crop_h) // 2
-
-            # Apply smoothing
-            if smooth_x == -1: # First frame
-                smooth_x, smooth_y = target_x_offset, target_y_offset
-            else:
-                smooth_x = int(smooth_x * (1 - smoothing_factor) + target_x_offset * smoothing_factor)
-                smooth_y = int(smooth_y * (1 - smoothing_factor) + target_y_offset * smoothing_factor)
-
-            x_offset = max(0, min(smooth_x, w - crop_w))
-            y_offset = max(0, min(smooth_y, h - crop_h))
-            
-            frame = frame[y_offset:y_offset+crop_h, x_offset:x_offset+crop_w]
-            final_frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
-
+        # Place the resized crop in the center of the 9:16 frame
+        y_pos = (target_h - fit_h) // 2
+        final_frame[y_pos:y_pos+fit_h, 0:target_w] = resized_crop
 
 
         current_time_for_caption = start + (frame_count / fps)
-        for seg in segs:
-            if seg.start <= current_time_for_caption <= seg.end:
-                _draw_trending_caption(final_frame, seg.text, caption_position)
-                break
+        if not no_captions:
+            for seg in segs:
+                if seg.start <= current_time_for_caption <= seg.end:
+                    # Adjust caption position to be within the 9:16 frame
+                    _draw_trending_caption(final_frame, seg.text, caption_position)
+                    break
         
         writer.write(final_frame)
         frame_count += 1
@@ -507,6 +478,7 @@ def export_journey_shorts(
     face_detection_scale_factor: float,
     face_detection_min_neighbors: int,
     face_detection_min_size: int,
+    no_captions: bool = False,
 ) -> List[ExportedClip]:
     clips: List[ExportedClip] = []
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -529,6 +501,7 @@ def export_journey_shorts(
                 face_detection_scale_factor=face_detection_scale_factor,
                 face_detection_min_neighbors=face_detection_min_neighbors,
                 face_detection_min_size=face_detection_min_size,
+                no_captions=no_captions,
             )
             subclips.append(sub)
 
@@ -546,6 +519,111 @@ def export_journey_shorts(
                 hashtags=journey.hashtags,
             )
         )
+
+    return clips
+
+
+
+def export_commentary_clips(
+    *,
+    video_path: Path,
+    transcript: List[TranscriptSegment],
+    journeys: Iterable[JourneyShort],
+    output_dir: Path,
+    kalman_process_variance: float,
+    kalman_measurement_variance: float,
+    caption_position: int,
+    face_detection_scale_factor: float,
+    face_detection_min_neighbors: int,
+    face_detection_min_size: int,
+    no_captions: bool = False,
+    commentary_model: str,
+    elevenlabs_voice_id: str,
+    max_commentary_chars: int,
+) -> List[ExportedClip]:
+    clips: List[ExportedClip] = []
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = output_dir / "_tmp_commentary"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    
+    elevenlabs_client = get_elevenlabs_client()
+
+    for idx, journey in enumerate(journeys, start=1):
+        # 1. Get the full clip for the journey
+        start_time = min(m.start for m in journey.moments)
+        end_time = max(m.end for m in journey.moments)
+        journey_segments = [s for s in transcript if s.start >= start_time and s.end <= end_time]
+        
+        # 2. Generate commentary for this journey
+        print(f"Generating commentary for clip {idx} (score: {journey.score:.2f})...")
+        journey_transcript = " ".join([s.text for s in journey_segments])
+        # Dynamic char limit based on score
+        char_limit = max_commentary_chars + int(journey.score * 150)
+        commentary_text = generate_commentary(journey_transcript, model=commentary_model, max_chars=char_limit)
+        
+        # 3. Generate audio for the commentary
+        audio_path = tmp_dir / f"commentary_{idx}.mp3"
+        generate_and_save_audio(
+            client=elevenlabs_client,
+            text=commentary_text,
+            voice=elevenlabs_voice_id,
+            output_path=str(audio_path),
+        )
+        print(f"Audio for clip {idx} saved to {audio_path}")
+
+        with VideoFileClip(str(video_path)).subclip(start_time, end_time) as video:
+            # 4. Identify the hook
+            hook = identify_hook(journey_segments, model=commentary_model)
+            hook_start = hook["start"] - start_time
+            hook_end = hook["end"] - start_time
+
+            # 5. Reorder the video
+            hook_clip = video.subclip(hook_start, hook_end)
+            main_clip_part1 = video.subclip(0, hook_start)
+            main_clip_part2 = video.subclip(hook_end, video.duration)
+            
+            reordered_video = concatenate_videoclips([hook_clip, main_clip_part1, main_clip_part2])
+
+            # 6. Add commentary audio
+            with AudioFileClip(str(audio_path)) as commentary_audio:
+                if commentary_audio.duration > reordered_video.duration:
+                    final_audio = commentary_audio.subclip(0, reordered_video.duration)
+                else:
+                    final_audio = commentary_audio
+                
+                final_video = reordered_video.set_audio(final_audio)
+
+                # 7. Save and render
+                temp_video_path = tmp_dir / f"temp_reordered_{idx}.mp4"
+                final_video.write_videofile(str(temp_video_path), codec="libx264", audio_codec="aac", temp_audiofile=tmp_dir / 'temp-audio.m4a', remove_temp=True)
+
+                out_path = output_dir / f"clip_{idx:02d}.mp4"
+                _render_segment(
+                    video_path=temp_video_path,
+                    transcript=journey_segments,
+                    start=0,
+                    end=final_video.duration,
+                    out_path=out_path,
+                    kalman_process_variance=kalman_process_variance,
+                    kalman_measurement_variance=kalman_measurement_variance,
+                    caption_position=caption_position,
+                    face_detection_scale_factor=face_detection_scale_factor,
+                    face_detection_min_neighbors=face_detection_min_neighbors,
+                    face_detection_min_size=face_detection_min_size,
+                    no_captions=no_captions,
+                )
+
+                clips.append(
+                    ExportedClip(
+                        path=out_path,
+                        start=start_time,
+                        end=end_time,
+                        text=" ".join(m.text for m in journey.moments),
+                        title=journey.title,
+                        description=journey.description,
+                        hashtags=journey.hashtags,
+                    )
+                )
 
     return clips
 

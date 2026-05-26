@@ -10,7 +10,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential_jitter
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from .moments import MicroMoment
-from .highlights import _heuristic_score, _calculate_audio_energy  # reuse text heuristic
+from .highlights import _heuristic_score, _calculate_audio_energy
 
 
 @dataclass(frozen=True)
@@ -54,59 +54,103 @@ def _assemble_heuristic(
     k: int,
     min_total_s: float,
     max_total_s: float,
-    video_path: Optional[Path] = None,
+    video_path: Optional[str] = None,
 ) -> List[JourneyShort]:
     """
-    Assemble moments into journeys by grouping adjacent moments.
+    Assemble moments into journeys using a narrative-centric approach (hook-context-payoff).
     """
     if not moments:
         return []
 
-    scores = _score_moments(moments, str(video_path) if video_path else None)
+    scores = _score_moments(moments, video_path)
     
-    groups: List[List[MicroMoment]] = []
-    if not moments:
-        return []
-
-    current_group = [moments[0]]
-    for i in range(1, len(moments)):
-        prev_moment = moments[i-1]
-        current_moment = moments[i]
-        
-        gap = current_moment.start - prev_moment.end
-        
-        # If the gap is small, add to the current group
-        if gap < 2.5: # seconds
-            current_group.append(current_moment)
-        else:
-            # Otherwise, start a new group
-            groups.append(current_group)
-            current_group = [current_moment]
-    
-    groups.append(current_group)
+    # Identify potential "payoff" moments (top 40% highest scores)
+    ranked_moments = sorted(moments, key=lambda m: scores.get(m.id, 0.0), reverse=True)
+    num_payoffs = min(len(ranked_moments), max(5, int(len(ranked_moments) * 0.4)))
+    potential_payoffs = ranked_moments[:num_payoffs]
 
     journeys: List[JourneyShort] = []
-    for group in groups:
-        duration = sum(m.duration for m in group)
-        if min_total_s <= duration <= max_total_s:
-            
-            # Score is the average of the moments' scores
-            score = sum(scores.get(m.id, 0.0) for m in group) / len(group)
-            
-            # Title from the first moment
-            title = group[0].text[:80].strip()
-            description = " ".join(m.text for m in group)
+    moment_indices = {m.id: i for i, m in enumerate(moments)}
 
+    for payoff in potential_payoffs:
+        payoff_idx = moment_indices.get(payoff.id)
+        if payoff_idx is None:
+            continue
+
+        # --- Build Context (optional) ---
+        context_moments: List[MicroMoment] = []
+        current_duration = payoff.duration
+        
+        # Look backwards from the payoff moment to find context
+        for i in range(payoff_idx - 1, -1, -1):
+            context_moment = moments[i]
+            
+            if (payoff.start - context_moment.end) > 15.0:
+                break
+            
+            if (current_duration + context_moment.duration) > max_total_s:
+                break
+
+            context_moments.insert(0, context_moment)
+            current_duration += context_moment.duration
+
+        # --- Create a simple Hook ---
+        hook_duration = min(payoff.duration, 3.0)
+        hook_moment = MicroMoment(
+            id=f"{payoff.id}_hook",
+            start=payoff.start,
+            end=payoff.start + hook_duration,
+            text=payoff.text,
+        )
+
+        # --- Create the rest of the payoff moment ---
+        rest_of_payoff_start = payoff.start + hook_duration
+        if rest_of_payoff_start < payoff.end:
+            rest_of_payoff = MicroMoment(
+                id=f"{payoff.id}_rest",
+                start=rest_of_payoff_start,
+                end=payoff.end,
+                text=payoff.text,
+            )
+            final_moments = [hook_moment] + context_moments + [rest_of_payoff]
+        else:
+            final_moments = [hook_moment] + context_moments
+
+        total_duration = sum(m.duration for m in final_moments)
+
+        if min_total_s <= total_duration <= max_total_s:
+            title = payoff.text[:80].strip()
+            description = " ".join(m.text for m in context_moments) + " " + payoff.text
+            
             journeys.append(JourneyShort(
-                moments=tuple(group),
+                moments=tuple(final_moments),
                 title=title,
-                score=score,
+                score=scores.get(payoff.id, 0.0),
                 description=description,
-                hashtags=["#shorts", "#highlight"]
+                hashtags=["#shorts", "#highlight", "#story"]
             ))
 
-    journeys.sort(key=lambda j: j.score, reverse=True)
-    return journeys[:k]
+    # Fallback: if not enough journeys, create simple ones from high-scoring moments
+    if len(journeys) < k:
+        for m in potential_payoffs:
+            if min_total_s <= m.duration <= max_total_s:
+                journeys.append(JourneyShort(
+                    moments=(m,),
+                    title=m.text[:80].strip(),
+                    score=scores.get(m.id, 0.0),
+                    description=m.text,
+                    hashtags=["#shorts", "#highlight"]
+                ))
+
+    # Remove duplicate journeys
+    unique_journeys = []
+    seen_titles = set()
+    for j in sorted(journeys, key=lambda x: x.score, reverse=True):
+        if j.title not in seen_titles:
+            unique_journeys.append(j)
+            seen_titles.add(j.title)
+
+    return unique_journeys[:k]
 
 
 @retry(wait=wait_exponential_jitter(initial=1, max=8), stop=stop_after_attempt(2))

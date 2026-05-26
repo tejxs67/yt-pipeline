@@ -16,8 +16,11 @@ from pipeline.journeys import assemble_journeys
 from pipeline.moments import build_micro_moments
 from pipeline.moments import merge_adjacent_moments
 from pipeline.transcriber import transcribe_video
-from pipeline.video import export_journey_shorts, ExportedClip
+from pipeline.video import export_journey_shorts, ExportedClip, export_commentary_clips
 from pipeline.youtube_uploader import upload_clips_to_youtube
+from pipeline.commentary import generate_commentary
+from pipeline.eleven_labs import get_elevenlabs_client, generate_and_save_audio
+
 
 
 
@@ -103,6 +106,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--face-detection-scale-factor", type=float, default=2.0, help="Face detection scale factor.")
     parser.add_argument("--face-detection-min-neighbors", type=int, default=5, help="Face detection min neighbors.")
     parser.add_argument("--face-detection-min-size", type=int, default=50, help="Face detection min size.")
+    parser.add_argument(
+        "--commentary-model",
+        type=str,
+        default="gpt-3.5-turbo",
+        help="LLM model for generating commentary.",
+    )
+    parser.add_argument(
+        "--generate-commentary",
+        action="store_true",
+        help="If set, generate commentary for the video.",
+    )
+    parser.add_argument(
+        "--elevenlabs-voice-id",
+        type=str,
+        default="21m00Tcm4TlvDq8ikWAM",  # A default voice ID
+        help="Eleven Labs voice ID to use for the commentary.",
+    )
+    parser.add_argument(
+        "--no-captions",
+        action="store_true",
+        help="If set, do not burn captions into the video.",
+    )
+    parser.add_argument(
+        "--max-commentary-chars",
+        type=int,
+        default=300,
+        help="Base character limit for generated commentary.",
+    )
     return parser.parse_args()
 
 
@@ -133,47 +164,65 @@ def main() -> None:
             encoding="utf-8",
         )
 
-    print("Building micro-moments...")
-    moments = build_micro_moments(transcript, min_s=args.micro_min, max_s=args.micro_max)
-    if not moments:
-        print("No micro-moments produced. Exiting.")
-        sys.exit(0)
-   
-    print("Merging adjacent moments...")
-    moments = merge_adjacent_moments(moments, max_gap=1.2, max_duration=25.0)
+    print("Finding highlight moments...")
+    moments = build_micro_moments(
+        transcript,
+        min_s=args.micro_min,
+        max_s=args.micro_max,
+    )
+    moments = merge_adjacent_moments(moments)
 
+    if args.llm_model and args.allow_paid_llm:
+        print(f"Assembling journeys with LLM: {args.llm_model}...")
+    else:
+        print("Assembling journeys locally...")
 
-    print("Assembling journey shorts...")
     journeys = assemble_journeys(
-        moments=moments,
+        moments,
         k=args.top_k,
         min_total_s=args.min_duration,
         max_total_s=args.max_duration,
-        video_path=video_path,
         llm_model=args.llm_model,
         allow_paid_llm=args.allow_paid_llm,
     )
-    if not journeys:
-        print("No journey shorts assembled. Exiting.")
-        sys.exit(0)
 
     # Sort journeys by score and take the top-k
     journeys.sort(key=lambda j: j.score, reverse=True)
     top_journeys = journeys[:args.top_k]
 
-    print("Exporting clips (9:16 with burned-in captions)...")
-    clips = export_journey_shorts(
-        video_path=video_path,
-        transcript=transcript,
-        journeys=top_journeys,
-        output_dir=args.output_dir,
-        kalman_process_variance=args.kalman_process_variance,
-        kalman_measurement_variance=args.kalman_measurement_variance,
-        caption_position=args.caption_position,
-        face_detection_scale_factor=args.face_detection_scale_factor,
-        face_detection_min_neighbors=args.face_detection_min_neighbors,
-        face_detection_min_size=args.face_detection_min_size,
-    )
+    if args.generate_commentary:
+        print("Exporting clips with commentary...")
+        clips = export_commentary_clips(
+            video_path=video_path,
+            transcript=transcript,
+            journeys=top_journeys,
+            output_dir=args.output_dir,
+            kalman_process_variance=args.kalman_process_variance,
+            kalman_measurement_variance=args.kalman_measurement_variance,
+            caption_position=args.caption_position,
+            face_detection_scale_factor=args.face_detection_scale_factor,
+            face_detection_min_neighbors=args.face_detection_min_neighbors,
+            face_detection_min_size=args.face_detection_min_size,
+            no_captions=args.no_captions,
+            commentary_model=args.commentary_model,
+            elevenlabs_voice_id=args.elevenlabs_voice_id,
+            max_commentary_chars=args.max_commentary_chars,
+        )
+    else:
+        print("Exporting clips (9:16 with burned-in captions)...")
+        clips = export_journey_shorts(
+            video_path=video_path,
+            transcript=transcript,
+            journeys=top_journeys,
+            output_dir=args.output_dir,
+            kalman_process_variance=args.kalman_process_variance,
+            kalman_measurement_variance=args.kalman_measurement_variance,
+            caption_position=args.caption_position,
+            face_detection_scale_factor=args.face_detection_scale_factor,
+            face_detection_min_neighbors=args.face_detection_min_neighbors,
+            face_detection_min_size=args.face_detection_min_size,
+            no_captions=args.no_captions,
+        )
 
     print(f"Generated {len(clips)} clips.")
 
@@ -184,7 +233,7 @@ def main() -> None:
                 f.write(f"--- Clip {i} ---\n")
                 f.write(f"Title: {clip.title}\n")
                 f.write(f"Description: {clip.description}\n")
-                f.write(f"Hashtags: {' '.join(clip.hashtags)}\n\n")
+                f.write(f"Hashtags: {' '.join(clip.hashtags or [])}\n\n")
         print(f"Metadata saved to {metadata_path}")
 
     # Delete the large source file if the pipeline ran successfully and the user
